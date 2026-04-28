@@ -44,6 +44,9 @@ export const LEGACY_SYSTEM_STATE_DIR = isWindows
 /** Per-user state directory. All proxy state lives here regardless of port. */
 export const USER_STATE_DIR = path.join(os.homedir(), ".portless");
 
+/** @deprecated Use USER_STATE_DIR. Aliases to LEGACY_SYSTEM_STATE_DIR. */
+export const SYSTEM_STATE_DIR = LEGACY_SYSTEM_STATE_DIR;
+
 /** Minimum app port when finding a free port. */
 const MIN_APP_PORT = 4000;
 

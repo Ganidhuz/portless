@@ -1,44 +1,118 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { RouteInfo } from "./types.js";
+import type { RouteInfo, RouteProvider } from "./types.js";
 import { fixOwnership, isErrnoException } from "./utils.js";
+import { SYSTEM_STATE_DIR } from "./cli-utils.js";
 
 /** How long (ms) before a lock directory is considered stale and forcibly removed. */
 const STALE_LOCK_THRESHOLD_MS = 10_000;
 
-/** Total time budget (ms) for acquiring the file lock before giving up. */
-const LOCK_TIMEOUT_MS = 5_000;
+/** Default maximum number of retries when acquiring the file lock. */
+const LOCK_MAX_RETRIES = 20;
 
-/** Initial delay (ms) between lock acquisition retries (doubles each attempt). */
-const LOCK_RETRY_BASE_MS = 10;
-
-/** Maximum delay (ms) between lock acquisition retries. */
-const LOCK_RETRY_CAP_MS = 500;
+/** Delay (ms) between lock acquisition retries. */
+const LOCK_RETRY_DELAY_MS = 50;
 
 /** File permission mode for route and state files. */
 export const FILE_MODE = 0o644;
 
-/** Directory permission mode for the state directory. */
+/** Directory permission mode for the user state directory. */
 export const DIR_MODE = 0o755;
+
+/** Directory permission mode for the system state directory (world-writable with sticky bit). */
+export const SYSTEM_DIR_MODE = 0o1777;
+
+/** File permission mode for shared state files in the system state directory. */
+export const SYSTEM_FILE_MODE = 0o666;
+
+/** Default provider used by legacy route entries that don't store a provider. */
+export const DEFAULT_ROUTE_PROVIDER: RouteProvider = "builtin";
 
 export interface RouteMapping extends RouteInfo {
   pid: number;
 }
 
-/** Runtime check that a parsed JSON value is a valid RouteMapping. */
-function isValidRoute(value: unknown): value is RouteMapping {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    typeof (value as RouteMapping).hostname === "string" &&
-    typeof (value as RouteMapping).port === "number" &&
-    typeof (value as RouteMapping).pid === "number"
-  );
+export interface AddRouteOptions {
+  force?: boolean;
+  provider?: RouteProvider;
+  tailscalePath?: string;
+  tailscaleBaseUrl?: string;
+  tailscaleHttpsPort?: number;
+}
+
+function isRouteProvider(value: unknown): value is RouteProvider {
+  return value === "builtin" || value === "tailscale";
+}
+
+/** Return a route's provider, defaulting legacy records to builtin. */
+export function getRouteProvider(route: Pick<RouteMapping, "provider">): RouteProvider {
+  return route.provider ?? DEFAULT_ROUTE_PROVIDER;
+}
+
+/** Parse and validate a route JSON entry, including legacy builtin routes. */
+function parseRoute(value: unknown): RouteMapping | null {
+  if (typeof value !== "object" || value === null) {
+    return null;
+  }
+
+  const route = value as Partial<RouteMapping>;
+  if (
+    typeof route.hostname !== "string" ||
+    typeof route.port !== "number" ||
+    typeof route.pid !== "number"
+  ) {
+    return null;
+  }
+
+  if (route.provider !== undefined && !isRouteProvider(route.provider)) {
+    return null;
+  }
+
+  const normalized: RouteMapping = {
+    hostname: route.hostname,
+    port: route.port,
+    pid: route.pid,
+    ...(route.provider ? { provider: route.provider } : {}),
+  };
+
+  if (route.tailscalePath !== undefined) {
+    if (typeof route.tailscalePath !== "string") return null;
+    normalized.tailscalePath = route.tailscalePath;
+  }
+  if (route.tailscaleBaseUrl !== undefined) {
+    if (typeof route.tailscaleBaseUrl !== "string") return null;
+    normalized.tailscaleBaseUrl = route.tailscaleBaseUrl;
+  }
+  if (route.tailscaleHttpsPort !== undefined) {
+    if (typeof route.tailscaleHttpsPort !== "number") return null;
+    normalized.tailscaleHttpsPort = route.tailscaleHttpsPort;
+  }
+
+  return normalized;
+}
+
+function normalizeAddRouteOptions(options: boolean | AddRouteOptions): Required<AddRouteOptions> {
+  if (typeof options === "boolean") {
+    return {
+      force: options,
+      provider: DEFAULT_ROUTE_PROVIDER,
+      tailscalePath: "",
+      tailscaleBaseUrl: "",
+      tailscaleHttpsPort: 443,
+    };
+  }
+  return {
+    force: options.force ?? false,
+    provider: options.provider ?? DEFAULT_ROUTE_PROVIDER,
+    tailscalePath: options.tailscalePath ?? "",
+    tailscaleBaseUrl: options.tailscaleBaseUrl ?? "",
+    tailscaleHttpsPort: options.tailscaleHttpsPort ?? 443,
+  };
 }
 
 /**
- * Thrown when a route is already registered by a live process and --force was
- * not specified. With --force, the existing process is killed instead.
+ * Thrown when a route is already registered by a live process and --force
+ * was not specified.
  */
 export class RouteConflictError extends Error {
   readonly hostname: string;
@@ -77,14 +151,26 @@ export class RouteStore {
     this.onWarning = options?.onWarning;
   }
 
+  private isSystemDir(): boolean {
+    return this.dir === SYSTEM_STATE_DIR;
+  }
+
+  private get dirMode(): number {
+    return this.isSystemDir() ? SYSTEM_DIR_MODE : DIR_MODE;
+  }
+
+  private get fileMode(): number {
+    return this.isSystemDir() ? SYSTEM_FILE_MODE : FILE_MODE;
+  }
+
   ensureDir(): void {
     if (!fs.existsSync(this.dir)) {
-      fs.mkdirSync(this.dir, { recursive: true, mode: DIR_MODE });
+      fs.mkdirSync(this.dir, { recursive: true, mode: this.dirMode });
     }
     try {
-      fs.chmodSync(this.dir, DIR_MODE);
+      fs.chmodSync(this.dir, this.dirMode);
     } catch {
-      // May fail if directory is owned by another user; non-fatal
+      // May fail if directory is owned by another user (e.g. root); non-fatal
     }
     fixOwnership(this.dir);
   }
@@ -93,8 +179,7 @@ export class RouteStore {
     return this.routesPath;
   }
 
-  // Locking
-  // ---------------------------------------------------------------------------
+  // -- Locking ---------------------------------------------------------------
 
   private static readonly sleepBuffer = new Int32Array(new SharedArrayBuffer(4));
 
@@ -102,16 +187,14 @@ export class RouteStore {
     Atomics.wait(RouteStore.sleepBuffer, 0, 0, ms);
   }
 
-  private acquireLock(): boolean {
-    const deadline = Date.now() + LOCK_TIMEOUT_MS;
-    let delay = LOCK_RETRY_BASE_MS;
-
-    while (Date.now() < deadline) {
+  private acquireLock(maxRetries = LOCK_MAX_RETRIES, retryDelayMs = LOCK_RETRY_DELAY_MS): boolean {
+    for (let i = 0; i < maxRetries; i++) {
       try {
         fs.mkdirSync(this.lockPath);
         return true;
       } catch (err: unknown) {
         if (isErrnoException(err) && err.code === "EEXIST") {
+          // Check for stale lock
           try {
             const stat = fs.statSync(this.lockPath);
             if (Date.now() - stat.mtimeMs > STALE_LOCK_THRESHOLD_MS) {
@@ -119,16 +202,18 @@ export class RouteStore {
               continue;
             }
           } catch {
+            // Lock dir gone already; retry
             continue;
           }
-          const jitter = Math.floor(Math.random() * delay);
-          this.syncSleep(delay + jitter);
-          delay = Math.min(delay * 2, LOCK_RETRY_CAP_MS);
+          // Wait and retry
+          this.syncSleep(retryDelayMs);
         } else {
+          // Unexpected error (e.g. missing parent dir); cannot acquire lock
           return false;
         }
       }
     }
+    // Timed out waiting for lock
     return false;
   }
 
@@ -140,8 +225,7 @@ export class RouteStore {
     }
   }
 
-  // Route I/O
-  // ---------------------------------------------------------------------------
+  // -- Route I/O -------------------------------------------------------------
 
   private isProcessAlive(pid: number): boolean {
     try {
@@ -158,7 +242,7 @@ export class RouteStore {
    * already holds the lock (i.e. inside addRoute/removeRoute) to avoid
    * unprotected concurrent writes.
    */
-  loadRoutes(persistCleanup = false): RouteMapping[] {
+  loadRoutes(persistCleanup = false, provider?: RouteProvider): RouteMapping[] {
     if (!fs.existsSync(this.routesPath)) {
       return [];
     }
@@ -175,74 +259,89 @@ export class RouteStore {
         this.onWarning?.(`Corrupted routes file (expected array): ${this.routesPath}`);
         return [];
       }
-      const routes: RouteMapping[] = parsed.filter(isValidRoute);
+      const routes: RouteMapping[] = parsed.map(parseRoute).filter((r): r is RouteMapping => !!r);
       // Filter out stale routes whose owning process is no longer alive
-      const alive = routes.filter((r) => r.pid === 0 || this.isProcessAlive(r.pid));
+      const alive = routes.filter((r) => this.isProcessAlive(r.pid));
       if (persistCleanup && alive.length !== routes.length) {
         // Persist the cleaned-up list so stale entries don't accumulate.
         // Only safe when caller holds the lock.
         try {
           fs.writeFileSync(this.routesPath, JSON.stringify(alive, null, 2), {
-            mode: FILE_MODE,
+            mode: this.fileMode,
           });
         } catch {
           // Write may fail (permissions); non-fatal
         }
       }
-      return alive;
+      if (!provider) {
+        return alive;
+      }
+      return alive.filter((r) => getRouteProvider(r) === provider);
     } catch {
       return [];
     }
   }
 
   private saveRoutes(routes: RouteMapping[]): void {
-    fs.writeFileSync(this.routesPath, JSON.stringify(routes, null, 2), { mode: FILE_MODE });
+    fs.writeFileSync(this.routesPath, JSON.stringify(routes, null, 2), { mode: this.fileMode });
     fixOwnership(this.routesPath);
   }
 
-  /**
-   * Register a route. When `force` is true and the hostname is already claimed
-   * by another live process, that process is sent SIGTERM before the route is
-   * replaced. Returns the PID of the killed process (if any) so the caller can
-   * log it.
-   */
-  addRoute(hostname: string, port: number, pid: number, force = false): number | undefined {
+  addRoute(
+    hostname: string,
+    port: number,
+    pid: number,
+    options: boolean | AddRouteOptions = false
+  ): void {
     this.ensureDir();
     if (!this.acquireLock()) {
       throw new Error("Failed to acquire route lock");
     }
-    let killedPid: number | undefined;
     try {
+      const normalizedOptions = normalizeAddRouteOptions(options);
+      const provider = normalizedOptions.provider;
       const routes = this.loadRoutes(true);
-      const existing = routes.find((r) => r.hostname === hostname);
-      if (existing && existing.pid !== pid && this.isProcessAlive(existing.pid)) {
-        if (!force) {
-          throw new RouteConflictError(hostname, existing.pid);
-        }
-        // --force: kill the existing process before taking over
-        try {
-          process.kill(existing.pid, "SIGTERM");
-          killedPid = existing.pid;
-        } catch {
-          // Process may have exited between the check and the kill; non-fatal
-        }
+      const existing = routes.find(
+        (r) => r.hostname === hostname && getRouteProvider(r) === provider
+      );
+      if (
+        existing &&
+        existing.pid !== pid &&
+        this.isProcessAlive(existing.pid) &&
+        !normalizedOptions.force
+      ) {
+        throw new RouteConflictError(hostname, existing.pid);
       }
-      const filtered = routes.filter((r) => r.hostname !== hostname);
-      filtered.push({ hostname, port, pid });
+      const filtered = routes.filter(
+        (r) => !(r.hostname === hostname && getRouteProvider(r) === provider)
+      );
+      const next: RouteMapping = {
+        hostname,
+        port,
+        pid,
+        ...(provider !== DEFAULT_ROUTE_PROVIDER ? { provider } : {}),
+      };
+      if (provider === "tailscale") {
+        next.tailscalePath = normalizedOptions.tailscalePath || `/${hostname}`;
+        next.tailscaleBaseUrl = normalizedOptions.tailscaleBaseUrl || "";
+        next.tailscaleHttpsPort = normalizedOptions.tailscaleHttpsPort;
+      }
+      filtered.push(next);
       this.saveRoutes(filtered);
     } finally {
       this.releaseLock();
     }
-    return killedPid;
   }
 
-  removeRoute(hostname: string): void {
+  removeRoute(hostname: string, provider: RouteProvider = DEFAULT_ROUTE_PROVIDER): void {
     this.ensureDir();
     if (!this.acquireLock()) {
       throw new Error("Failed to acquire route lock");
     }
     try {
-      const routes = this.loadRoutes(true).filter((r) => r.hostname !== hostname);
+      const routes = this.loadRoutes(true).filter(
+        (r) => !(r.hostname === hostname && getRouteProvider(r) === provider)
+      );
       this.saveRoutes(routes);
     } finally {
       this.releaseLock();

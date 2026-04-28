@@ -1,7 +1,7 @@
 {
-  "name": "portless",
-  "version": "0.11.0",
-  "description": "Replace port numbers with stable, named .localhost URLs. For humans and agents.",
+  "name": "portless-baymax",
+  "version": "0.11.0-baymax.1",
+  "description": "Baymax & Ganidhu's portless fork - Tailscale serve support added. Replace port numbers with stable, named .localhost URLs.",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

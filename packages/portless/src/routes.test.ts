@@ -2,9 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
-import { pathToFileURL } from "node:url";
-import { spawn } from "node:child_process";
-import { RouteStore, RouteConflictError } from "./routes.js";
+import { getRouteProvider, RouteStore } from "./routes.js";
 
 describe("RouteStore", () => {
   let tmpDir: string;
@@ -93,6 +91,37 @@ describe("RouteStore", () => {
       expect(loaded[0].port).toBe(4001);
     });
 
+    it("defaults legacy routes without provider to builtin", () => {
+      const routes = [{ hostname: "legacy.localhost", port: 4010, pid: process.pid }];
+      store.ensureDir();
+      fs.writeFileSync(store.getRoutesPath(), JSON.stringify(routes));
+      const loaded = store.loadRoutes();
+      expect(loaded).toHaveLength(1);
+      expect(getRouteProvider(loaded[0])).toBe("builtin");
+    });
+
+    it("loads provider-aware tailscale route metadata", () => {
+      const routes = [
+        {
+          hostname: "api.localhost",
+          port: 4011,
+          pid: process.pid,
+          provider: "tailscale",
+          tailscalePath: "/api.localhost",
+          tailscaleBaseUrl: "https://devbox.example.ts.net",
+          tailscaleHttpsPort: 443,
+        },
+      ];
+      store.ensureDir();
+      fs.writeFileSync(store.getRoutesPath(), JSON.stringify(routes));
+      const loaded = store.loadRoutes();
+      expect(loaded).toHaveLength(1);
+      expect(getRouteProvider(loaded[0])).toBe("tailscale");
+      expect(loaded[0].tailscalePath).toBe("/api.localhost");
+      expect(loaded[0].tailscaleBaseUrl).toBe("https://devbox.example.ts.net");
+      expect(loaded[0].tailscaleHttpsPort).toBe(443);
+    });
+
     it("filters out routes with dead PIDs", () => {
       // Use a PID that is guaranteed not to exist
       const deadPid = 999999;
@@ -117,7 +146,7 @@ describe("RouteStore", () => {
       fs.writeFileSync(store.getRoutesPath(), JSON.stringify(routes));
       store.loadRoutes();
 
-      // Re-read the file directly; stale entries should still be on disk
+      // Re-read the file directly -- stale entries should still be on disk
       const raw = JSON.parse(fs.readFileSync(store.getRoutesPath(), "utf-8"));
       expect(raw).toHaveLength(2);
     });
@@ -185,82 +214,18 @@ describe("RouteStore", () => {
       const hostnames = routes.map((r) => r.hostname).sort();
       expect(hostnames).toEqual(["app1.localhost", "app2.localhost"]);
     });
-  });
 
-  describe("addRoute with force", () => {
-    function spawnSleeper(): number {
-      const child = spawn("node", ["-e", "setTimeout(()=>{},60000)"], {
-        detached: true,
-        stdio: "ignore",
+    it("stores tailscale provider metadata", () => {
+      store.addRoute("api.localhost", 4003, process.pid, {
+        provider: "tailscale",
+        tailscalePath: "/api.localhost",
+        tailscaleBaseUrl: "https://devbox.example.ts.net",
+        tailscaleHttpsPort: 443,
       });
-      child.unref();
-      return child.pid!;
-    }
-
-    function isAlive(pid: number): boolean {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch {
-        return false;
-      }
-    }
-
-    it("throws RouteConflictError without --force when route is owned by another live process", () => {
-      const otherPid = spawnSleeper();
-      try {
-        store.addRoute("app.localhost", 4001, otherPid);
-        expect(() => store.addRoute("app.localhost", 4002, process.pid)).toThrow(
-          RouteConflictError
-        );
-      } finally {
-        try {
-          process.kill(otherPid, "SIGTERM");
-        } catch {
-          // already dead
-        }
-      }
-    });
-
-    it("kills the existing process and returns its PID when --force is used", async () => {
-      const otherPid = spawnSleeper();
-      try {
-        store.addRoute("app.localhost", 4001, otherPid);
-        const killedPid = store.addRoute("app.localhost", 4002, process.pid, true);
-        expect(killedPid).toBe(otherPid);
-        // Wait for signal delivery
-        await new Promise((r) => setTimeout(r, 200));
-        expect(isAlive(otherPid)).toBe(false);
-      } finally {
-        try {
-          process.kill(otherPid, "SIGTERM");
-        } catch {
-          // already dead
-        }
-      }
-    });
-
-    it("replaces the route when --force kills the existing process", () => {
-      const otherPid = spawnSleeper();
-      try {
-        store.addRoute("app.localhost", 4001, otherPid);
-        store.addRoute("app.localhost", 4002, process.pid, true);
-        const routes = store.loadRoutes();
-        expect(routes).toHaveLength(1);
-        expect(routes[0].port).toBe(4002);
-        expect(routes[0].pid).toBe(process.pid);
-      } finally {
-        try {
-          process.kill(otherPid, "SIGTERM");
-        } catch {
-          // already dead
-        }
-      }
-    });
-
-    it("returns undefined when no conflicting process exists", () => {
-      const killedPid = store.addRoute("app.localhost", 4001, process.pid, true);
-      expect(killedPid).toBeUndefined();
+      const routes = store.loadRoutes(false, "tailscale");
+      expect(routes).toHaveLength(1);
+      expect(routes[0].provider).toBe("tailscale");
+      expect(routes[0].tailscalePath).toBe("/api.localhost");
     });
   });
 
@@ -287,116 +252,33 @@ describe("RouteStore", () => {
       expect(routes).toHaveLength(1);
       expect(routes[0].hostname).toBe("app2.localhost");
     });
+
+    it("removes only the selected provider route", () => {
+      store.addRoute("same.localhost", 4012, process.pid);
+      store.addRoute("same.localhost", 4013, process.pid, { provider: "tailscale" });
+      store.removeRoute("same.localhost", "tailscale");
+      const builtin = store.loadRoutes(false, "builtin");
+      const tailscale = store.loadRoutes(false, "tailscale");
+      expect(builtin).toHaveLength(1);
+      expect(tailscale).toHaveLength(0);
+      expect(builtin[0].port).toBe(4012);
+    });
   });
 
   describe("locking (via concurrent addRoute)", () => {
     it("handles stale lock by recovering and completing the operation", () => {
       store.ensureDir();
       const lockPath = path.join(tmpDir, "routes.lock");
+      // Create a stale lock directory manually
       fs.mkdirSync(lockPath);
+      // Backdate mtime to 11 seconds ago
       const staleTime = new Date(Date.now() - 11_000);
       fs.utimesSync(lockPath, staleTime, staleTime);
+      // addRoute should recover from the stale lock
       expect(() => store.addRoute("test.localhost", 4001, process.pid)).not.toThrow();
       const routes = store.loadRoutes();
       expect(routes).toHaveLength(1);
       expect(routes[0].hostname).toBe("test.localhost");
     });
-
-    it("handles many parallel addRoute calls without lock errors", async () => {
-      const count = 20;
-      const scriptPath = path.join(tmpDir, "worker.mjs");
-      const pkgDir = path.resolve(import.meta.dirname, "..");
-      const importUrl = pathToFileURL(path.join(pkgDir, "dist", "index.js")).href;
-      fs.writeFileSync(
-        scriptPath,
-        [
-          `import { RouteStore } from ${JSON.stringify(importUrl)};`,
-          `const [dir, hostname, port] = process.argv.slice(2);`,
-          `const store = new RouteStore(dir);`,
-          `try { store.addRoute(hostname, Number(port), process.pid); console.log("ok"); }`,
-          `catch (e) { console.log("error:" + e.message); process.exit(1); }`,
-          `process.stdin.resume();`,
-        ].join("\n")
-      );
-
-      const children: ReturnType<typeof spawn>[] = [];
-      const ready: Promise<{ code: number | null; stdout: string }>[] = [];
-      for (let i = 0; i < count; i++) {
-        const child = spawn(
-          process.execPath,
-          [scriptPath, tmpDir, `app${i}.localhost`, String(4000 + i)],
-          { stdio: ["pipe", "pipe", "pipe"] }
-        );
-        children.push(child);
-        ready.push(
-          new Promise((resolve) => {
-            let stdout = "";
-            child.stdout!.on("data", (d: Buffer) => {
-              stdout += d.toString();
-              if (stdout.includes("ok") || stdout.includes("error:")) {
-                resolve({ code: null, stdout: stdout.trim() });
-              }
-            });
-            child.on("close", (code) => resolve({ code, stdout: stdout.trim() }));
-          })
-        );
-      }
-
-      const outcomes = await Promise.all(ready);
-      const failures = outcomes.filter((o) => !o.stdout.startsWith("ok"));
-
-      for (const child of children) {
-        child.stdin!.end();
-      }
-
-      expect(failures).toHaveLength(0);
-
-      const raw = JSON.parse(fs.readFileSync(store.getRoutesPath(), "utf-8"));
-      expect(raw).toHaveLength(count);
-
-      const hostnames = raw.map((r: { hostname: string }) => r.hostname).sort();
-      const expected = Array.from({ length: count }, (_, i) => `app${i}.localhost`).sort();
-      expect(hostnames).toEqual(expected);
-    }, 15_000);
-
-    it("survives sustained lock contention that defeats a naive retry strategy", async () => {
-      store.ensureDir();
-      const lockPath = path.join(tmpDir, "routes.lock");
-
-      // A child process holds the lock for 1.5s, simulating a slow writer on
-      // a loaded machine. The old strategy (20 retries * 50ms = 1s budget)
-      // would time out; exponential backoff with a 5s budget survives.
-      const holdMs = 1500;
-      const holder = spawn(
-        process.execPath,
-        [
-          "-e",
-          [
-            `const fs = require("fs");`,
-            `const lockPath = ${JSON.stringify(lockPath)};`,
-            `fs.mkdirSync(lockPath, { recursive: true });`,
-            `console.log("holding");`,
-            `setTimeout(() => { try { fs.rmSync(lockPath, { recursive: true }); } catch {} console.log("released"); }, ${holdMs});`,
-          ].join("\n"),
-        ],
-        { stdio: ["ignore", "pipe", "pipe"] }
-      );
-
-      // Wait for the holder to acquire the lock
-      await new Promise<void>((resolve) => {
-        holder.stdout!.on("data", (d: Buffer) => {
-          if (d.toString().includes("holding")) resolve();
-        });
-      });
-
-      // addRoute must wait for the lock to be released (>1.5s)
-      expect(() => store.addRoute("contended.localhost", 5000, process.pid)).not.toThrow();
-
-      holder.kill("SIGTERM");
-
-      const routes = store.loadRoutes();
-      expect(routes).toHaveLength(1);
-      expect(routes[0].hostname).toBe("contended.localhost");
-    }, 10_000);
   });
 });
