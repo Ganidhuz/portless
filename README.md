@@ -1,6 +1,7 @@
-# portless
+# portless-baymax
 
-Replace port numbers with stable, named .localhost URLs for local development. For humans and agents.
+> Baymax & Ganidhu's fork of [vercel-labs/portless](https://github.com/vercel-labs/portless) with native Tailscale serve support.
+> Original: Replace port numbers with stable, named .localhost URLs for local development. For humans and agents.
 
 ```diff
 - "dev": "next dev"                  # http://localhost:3000

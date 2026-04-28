@@ -1,11 +1,12 @@
 ---
-name: portless
-description: Set up and use portless for named local dev server URLs (e.g. https://myapp.localhost instead of http://localhost:3000). Use when integrating portless into a project, configuring dev server names, setting up the local proxy, working with .localhost domains, or troubleshooting port/proxy issues.
+name: portless-baymax
+description: Baymax & Ganidhu's portless fork with Tailscale serve support. Set up and use portless for named local dev server URLs (e.g. https://myapp.localhost instead of http://localhost:3000). Use when integrating portless into a project, configuring dev server names, setting up the local proxy, working with .localhost domains, or troubleshooting port/proxy issues.
 ---
 
-# Portless
+# portless-baymax
 
-Replace port numbers with stable, named .localhost URLs. For humans and agents.
+> Baymax & Ganidhu's fork of [vercel-labs/portless](https://github.com/vercel-labs/portless) with native Tailscale serve support.
+> Original: Replace port numbers with stable, named .localhost URLs. For humans and agents.
 
 ## Why portless
 
